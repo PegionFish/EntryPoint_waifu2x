@@ -1,0 +1,49 @@
+# waifu2x 模块依赖 —— 上游 nunif 依赖并集（pin d23721f1，docs/PLAN_WAIFU2X_MODULE.md §0 冻结侦察）
+# 底稿：上游 requirements.txt。本文件单文件承担全部后端（cuda / cpu），
+# 不使用 [runtime.requirements_by_backend]（D5）。
+#
+# 【torch / torchvision 刻意不写 —— 由平台统一解析（D5）】
+# 上游 requirements-torch.txt 锁 torch 2.7.1+cu128，与本平台
+# config/constraints.txt 直接冲突；平台 constraints 统一锁定
+# torch==2.11.0（cu130，含 sm_120 内核，RTX 5090 可用）。timm 的传递
+# 依赖会引入 torch/torchvision，`uv pip install -c <constraints>` 时即被
+# constraints 收敛到同一版本，模块文件不做任何 pin（含间接 pin）。
+# 索引提示见 config/constraints.txt 头注（cu130 变体 wheel 走
+# UV_EXTRA_INDEX_URL，不写入本文件）。注释风格参考
+# modules/realesr/requirements-torch.txt。
+#
+# 【刻意剔除的上游依赖（web / iw3-player / 开发工具专用，非推理运行时）】
+# - bottle==0.12.25 / waitress：上游自带 Bottle+waitress Web UI；PLAN D1 已弃用
+#   （无 /health 503 语义、无视频、契约不符），改自建 FastAPI adapter（见文末）
+# - hypercorn / pysubs2 / pyopenssl：iw3-player Web/字幕播放器专用
+# - flake8：上游开发期 lint 工具，运行时不需要
+# - opencv-python / torchtext / numpy<2：上游文件中即为注释占位；numpy 经
+#   scipy/torch 传递解析，不显式声明
+
+# ---- 上游 CLI 运行时（waifu2x CLI / 推理与模型加载）----
+requests
+tqdm
+scipy
+diskcache
+psutil
+pyyaml
+platformdirs
+packaging
+filelock
+
+# ---- 模型栈（上游 iw3 / depthpro / da3 共享依赖并集）----
+timm
+safetensors
+einops
+omegaconf
+addict
+pillow
+pillow_heif
+
+# ---- 视频：PyAV（官方 wheel 内嵌 ffmpeg，无需系统 ffmpeg）----
+av==15.0.0
+
+# ---- adapter 基础（FastAPI 自建 adapter，D1；与 realesr / comfyui-bridge 同基线）----
+fastapi>=0.100.0
+uvicorn[standard]>=0.23.0
+python-multipart>=0.0.6

@@ -1,5 +1,13 @@
 {
   "upstream": "https://github.com/nagadomi/nunif",
-  "module_ids": ["waifu2x"],
-  "note": "scaffold committed before first sync; upstream.json will be overwritten by scripts/sync-model-repos.sh"
+  "module_ids": [
+    "waifu2x"
+  ],
+  "note": "scaffold committed before first sync; upstream.json will be overwritten by scripts/sync-model-repos.sh",
+  "module_name": "waifu2x 图像/视频超分降噪",
+  "module_version": "0.1.0",
+  "adapted_from": "https://github.com/PegionFish/EntryPoint",
+  "entrypoint_commit": "5e8f2cd1",
+  "synced_at": "2026-09-08",
+  "models": []
 }
