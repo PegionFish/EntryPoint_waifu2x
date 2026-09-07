@@ -1,0 +1,5 @@
+{
+  "upstream": "https://github.com/nagadomi/nunif",
+  "module_ids": ["waifu2x"],
+  "note": "scaffold committed before first sync; upstream.json will be overwritten by scripts/sync-model-repos.sh"
+}
