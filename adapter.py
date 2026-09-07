@@ -105,8 +105,8 @@ _VIDEO_EXTRA_PARAMS: dict[str, dict] = {
     "crf": _p("integer", minimum=0, maximum=51, default=20),
     "preset": _p("select", options=_PRESETS, default="medium"),
     "max_fps": _p("integer", minimum=1, maximum=240, default=128),
-    "start_time": _p("string", pattern=_TIME_PATTERN),  # 可选：有值才传
-    "end_time": _p("string", pattern=_TIME_PATTERN),  # 可选：有值才传
+    "start_time": _p("string", pattern=_TIME_PATTERN, default=""),  # 空=未提供
+    "end_time": _p("string", pattern=_TIME_PATTERN, default=""),  # 空=未提供
 }
 # 视频：method 去掉 4x；format 固定由 video_format 决定（PLAN §2）
 _VIDEO_METHODS = ["noise_scale", "scale", "noise"]
@@ -406,6 +406,12 @@ def _validate_value(name: str, spec: dict, value: Any) -> tuple[Any, Optional[st
     return None, f"{name}: unsupported param type {ptype!r}"
 
 
+# 执行器注入的平台保留键（executor.rs send_module_request）：output_path 已
+# 被 runner 消费；staging_dir 是大体量中间数据的建议落点、output_format 是
+# 节点声明残留——两者本模块不消费，校验时忽略而非拒绝。
+PLATFORM_RESERVED_KEYS = {"staging_dir", "output_format"}
+
+
 def validate_params(capability: str, raw: Any) -> tuple[dict, list[str]]:
     """原始 params dict → (生效参数, 错误列表)。缺省填声明默认值；
     output_path（执行器注入）透传，仅要求非空字符串。"""
@@ -420,8 +426,14 @@ def validate_params(capability: str, raw: Any) -> tuple[dict, list[str]]:
             else:
                 effective[key] = value
             continue
+        if key in PLATFORM_RESERVED_KEYS:
+            continue
         if key not in specs:
             errors.append(f"unknown param: {key!r}")
+            continue
+        # 平台会把声明默认注入 params（必填语义）：默认为空串的"可选
+        # 时间参数"空值即未提供——跳过校验与生效参数（runner 有值才传 flag）
+        if value == "" and specs[key].get("default") == "":
             continue
         normalized, err = _validate_value(key, specs[key], value)
         if err:
@@ -461,8 +473,9 @@ def _kick_model_extraction() -> None:
         if _MODEL_EXTRACT["running"]:
             return
         env_dir = os.environ.get("EP_MODEL_DIR") or ""
-        zip_path = Path(env_dir)
-        if not (zip_path.is_file() and zip_path.suffix.lower() == ".zip"):
+        # EP_MODEL_DIR 本身是 zip，或平台 url 下载落位（目录内单个 zip）
+        zip_path = runner.find_model_archive(env_dir)
+        if zip_path is None:
             return
         _MODEL_EXTRACT["running"] = True
 

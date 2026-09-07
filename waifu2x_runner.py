@@ -168,6 +168,24 @@ def resolve_weights_dir(model_root: Path, style: str) -> Path:
     return weights
 
 
+def find_model_archive(env_dir: Optional[str]) -> Optional[Path]:
+    """定位待解压的模型 zip：EP_MODEL_DIR 本身是 zip，或其目录下的单个 zip
+    （平台 url 下载的实际落位：`<target_dir>/<原文件名>.zip`）。"""
+    if not env_dir:
+        return None
+    base = Path(env_dir)
+    if base.is_file() and base.suffix.lower() == ".zip":
+        return base
+    if base.is_dir():
+        try:
+            zips = sorted(p for p in base.glob("*.zip") if p.is_file())
+        except OSError:
+            return None
+        if len(zips) == 1:
+            return zips[0]
+    return None
+
+
 def peek_model_state() -> tuple[str, str]:
     """health 快速探测（只做一两层目录检查，无网络/无解压副作用）。
 
@@ -185,6 +203,14 @@ def peek_model_state() -> tuple[str, str]:
     if base.is_dir():
         if _find_swin_unet_dir(base, deep=False):
             return "ok", str(base)
+        # 浅层未见 → 深层确认一次（上游 zip 内层还有 pretrained_models/ 一级，
+        # 解压完成后 swin_unet 距 EP_MODEL_DIR 两层深；rglob 代价可忽略）
+        if _find_swin_unet_dir(base, deep=True):
+            return "ok", str(base)
+        # 目录里躺着一个待解压的 zip（平台 url 下载落位）→ 触发后台解压
+        archive = find_model_archive(env_dir)
+        if archive is not None:
+            return "starting", f"model archive not extracted yet: {archive}"
         return "unavailable", f"no swin_unet directory under {env_dir}"
     return "unavailable", f"EP_MODEL_DIR does not exist: {env_dir}"
 

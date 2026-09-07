@@ -64,8 +64,8 @@ noise_level = { type = "integer", default = 0, min = 0, max = 3, description = "
 style = { type = "select", options = ["art", "photo", "art_scan"], default = "art", description = "模型风格：art=动漫插画 / photo=照片 / art_scan=漫画扫描（映射上游 --style scan）" }
 format = { type = "select", options = ["png", "webp"], default = "png", description = "输出图片格式" }
 tta = { type = "boolean", default = false, description = "TTA（test-time augmentation，更慢更稳）" }
-tile_size = { type = "integer", min = 16, max = 1024, description = "推理 tile 边长（缺省=上游自动；显存不足时调小）" }
-batch_size = { type = "integer", min = 1, max = 8, description = "推理批大小（缺省=上游默认）" }
+tile_size = { type = "integer", default = 256, min = 16, max = 1024, description = "推理 tile 边长（上游 swin_unet 默认 256；photo 建议显式 640+batch 1 减少接缝；显存不足调小）" }
+batch_size = { type = "integer", default = 4, min = 1, max = 8, description = "推理批大小（上游默认 4；photo 建议 1）" }
 
 # ---- capability 2：视频超分/降噪（公共参数同上：method 去 4x、无 format，另加视频侧参数）----
 
@@ -81,12 +81,12 @@ method = { type = "select", options = ["noise_scale", "scale", "noise"], default
 noise_level = { type = "integer", default = 0, min = 0, max = 3, description = "降噪等级（0=不降噪）" }
 style = { type = "select", options = ["art", "photo", "art_scan"], default = "art", description = "模型风格（art_scan→上游 scan 别名）" }
 tta = { type = "boolean", default = false, description = "TTA（test-time augmentation，更慢更稳）" }
-tile_size = { type = "integer", min = 16, max = 1024, description = "推理 tile 边长（缺省=上游自动；显存不足时调小）" }
-batch_size = { type = "integer", min = 1, max = 8, description = "推理批大小（缺省=上游默认）" }
+tile_size = { type = "integer", default = 256, min = 16, max = 1024, description = "推理 tile 边长（上游 swin_unet 默认 256；photo 建议显式 640+batch 1 减少接缝；显存不足调小）" }
+batch_size = { type = "integer", default = 4, min = 1, max = 8, description = "推理批大小（上游默认 4；photo 建议 1）" }
 video_format = { type = "select", options = ["mp4", "mkv", "avi"], default = "mp4", description = "输出容器格式（同时决定输出扩展名）" }
 video_codec = { type = "select", options = ["libx264", "h264_nvenc", "hevc_nvenc"], default = "libx264", description = "视频编码器（nvenc 需 NVIDIA 硬编码可用）" }
 crf = { type = "integer", default = 20, min = 0, max = 51, description = "恒定质量因子（越小画质越高）" }
 preset = { type = "select", options = ["medium", "fast", "slow", "p1", "p2", "p3", "p4", "p5", "p6", "p7"], default = "medium", description = "编码速度档位（x264/x265 preset）" }
 max_fps = { type = "integer", default = 128, min = 1, max = 240, description = "输出帧率上限（上游 --max-fps）" }
-start_time = { type = "string", description = "剪辑起点（HH:MM:SS，缺省=从头）" }
-end_time = { type = "string", description = "剪辑终点（HH:MM:SS，缺省=到尾）" }
+start_time = { type = "string", default = "", description = "剪辑起点（HH:MM:SS，空=从头）" }
+end_time = { type = "string", default = "", description = "剪辑终点（HH:MM:SS，空=到尾）" }

@@ -227,7 +227,7 @@ def test_info_shape(module_env, monkeypatch):
     assert vp["crf"]["default"] == 20 and vp["crf"]["maximum"] == 51
     assert vp["preset"]["default"] == "medium" and "p1" in vp["preset"]["options"]
     assert vp["max_fps"]["default"] == 128
-    assert "default" not in vp["start_time"] and "pattern" in vp["start_time"]
+    assert vp["start_time"].get("default") == "" and "pattern" in vp["start_time"]
 
     assert cpu_info.json()["device"] == "cpu"
     assert cpu_info.json()["backend"] == "cpu"
