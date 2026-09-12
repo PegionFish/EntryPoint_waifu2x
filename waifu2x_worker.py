@@ -68,7 +68,8 @@ def _get_engine(weights_dir: str, gpu: int):
         return engine
     if _ENGINES:
         _reset_engines()
-    engine = Waifu2x(model_dir=key, gpus=gpu)
+    # gpus 为列表：与 CLI 一致（--gpu nargs="+"，ui_utils.create_device 消费列表）
+    engine = Waifu2x(model_dir=key, gpus=[gpu])
     device = create_device(gpu)
     _STATE = {
         "device": device,
@@ -82,9 +83,13 @@ def _get_engine(weights_dir: str, gpu: int):
 
 def _infer(req: dict) -> dict:
     """单图推理：与 ui_utils.waifu2x_main 的单文件分支同实现（process_image 原函数）。"""
+    import waifu2x.ui_utils as ui_utils
     from nunif.utils import pil_io as IL
     from os import path as osp
     from waifu2x.ui_utils import process_image
+    # process_image 内部引用 ui_utils 模块级 IL（上游仅在 waifu2x_main 中赋值）；
+    # worker 跳过 main → 此处显式注入（默认 pil 后端，与 CLI 缺省一致）
+    ui_utils.IL = IL
 
     t0 = time.perf_counter()
     weights_dir = req["weights_dir"]
