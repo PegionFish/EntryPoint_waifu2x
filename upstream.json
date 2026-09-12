@@ -7,7 +7,7 @@
   "module_name": "waifu2x 图像/视频超分降噪",
   "module_version": "0.1.0",
   "adapted_from": "https://github.com/PegionFish/EntryPoint",
-  "entrypoint_commit": "2b8fffab",
-  "synced_at": "2026-09-08",
+  "entrypoint_commit": "36b753c9",
+  "synced_at": "2026-09-12",
   "models": []
 }

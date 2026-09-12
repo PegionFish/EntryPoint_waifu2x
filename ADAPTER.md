@@ -3,7 +3,7 @@
 本仓库是 [EntryPoint](https://github.com/PegionFish/EntryPoint) 对上游
 [waifu2x 图像/视频超分降噪](https://github.com/nagadomi/nunif) 的适配层镜像，反向同步自主仓库。
 
-- 同步自: https://github.com/PegionFish/EntryPoint（source commit: `2b8fffab`，2026-09-08）
+- 同步自: https://github.com/PegionFish/EntryPoint（source commit: `36b753c9`，2026-09-12）
 - GitHub 插件 repo: https://github.com/PegionFish/EntryPoint_waifu2x
 - 上游: https://github.com/nagadomi/nunif
 - 主仓库对应目录: modules/waifu2x

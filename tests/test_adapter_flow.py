@@ -541,21 +541,48 @@ def test_timeout_504(module_env, monkeypatch):
     assert "timed out after 1s" in body["message"]
 
 
-def test_queue_full_503_second_concurrent_request(module_env, monkeypatch):
-    monkeypatch.setenv("FAKE_SLEEP", "1.5")  # 让第一个请求占据并发闸
+def test_concurrent_second_request_queues_then_succeeds(module_env, monkeypatch):
+    """新语义（动态并发配套）：闸满后请求排队等待而非立即 503，空出即执行。
+
+    直接操纵信号量占满并发闸（时序确定，不依赖子进程 sleep 竞态）。
+    """
+    async def _t():
+        async with _running_client() as client:
+            # 人为占满并发闸，再发起第二个请求（排队中）
+            gate = adapter._get_gate()
+            await gate.acquire()
+            second_task = asyncio.create_task(_post_image(client))
+            await asyncio.sleep(0.3)  # 确保第二个已在排队
+            gate.release()  # 放行
+            second = await second_task
+            # 随后正常请求不受影响
+            third = await _post_image(client)
+            return second, third
+
+    second, third = _run(_t())
+    assert second.status_code == 200, second.text
+    assert Path(second.json()["result"]).is_file()
+    assert third.status_code == 200, third.text
+
+
+def test_queue_full_503_after_queue_timeout(module_env, monkeypatch):
+    """排队超过 WAIFU2X_QUEUE_TIMEOUT 才 503 QUEUE_FULL（兜底拒绝）。"""
+    monkeypatch.setenv("WAIFU2X_QUEUE_TIMEOUT", "0.2")
 
     async def _t():
         async with _running_client() as client:
-            first_task = asyncio.create_task(_post_image(client))
-            await asyncio.sleep(0.5)  # 确保第一个已进入推理
-            second = await _post_image(client)
-            first = await first_task
-            return first, second
+            # 占满并发闸且不放行 → 第二请求排队 0.2s 超时 → 503
+            gate = adapter._get_gate()
+            await gate.acquire()
+            try:
+                second = await asyncio.wait_for(_post_image(client), timeout=10)
+            finally:
+                gate.release()
+            return second
 
-    first, second = _run(_t())
-    assert first.status_code == 200, first.text
+    second = _run(_t())
     body = _assert_error(second, 503, "QUEUE_FULL")
-    assert "already running" in body["message"]
+    assert "inference slots busy" in body["message"]
 
 
 # ── 直接单测：runner 的模型解析与命令组装（无 HTTP） ─────────────────

@@ -68,7 +68,31 @@ CLONE_ATTEMPTS = 3  # 首次 + 重试 2 次（PLAN §6 风险表）
 CLONE_TIMEOUT_SECS = 600.0
 
 # 单并发闸（D2：子进程推理重资源；第二请求立即 503 QUEUE_FULL）
-_INFERENCE_GATE = threading.Semaphore(1)
+# 并发闸容量 = runner.max_concurrent()（WAIFU2X_MAX_CONCURRENT，缺省 1），
+# 与 module.toml `[compute] max_concurrent` 声明及 EP 准入器同口径；
+# EP 动态准入是第一道闸，本闸为兜底——超发请求排队（WAIFU2X_QUEUE_TIMEOUT
+# 秒，缺省 600）而非立即 503，超时才拒绝。asyncio 原生信号量：排队取消
+# 语义干净（线程版信号量在 3.12+ wait_for 下超时不会触发）。
+# 按事件循环惰性构建：模块级信号量会绑定首个使用的 loop（测试/多 loop
+# 场景下跨 loop 使用直接 RuntimeError）。
+_GATE_REF: tuple | None = None
+_GATE_LOCK = threading.Lock()
+
+
+def _get_gate() -> asyncio.Semaphore:
+    global _GATE_REF
+    loop = asyncio.get_running_loop()
+    with _GATE_LOCK:
+        if _GATE_REF is None or _GATE_REF[0] is not loop:
+            _GATE_REF = (loop, asyncio.Semaphore(runner.max_concurrent()))
+        return _GATE_REF[1]
+
+
+def _queue_timeout_secs() -> float:
+    try:
+        return float(os.environ.get("WAIFU2X_QUEUE_TIMEOUT", "600") or "600")
+    except ValueError:
+        return 600.0
 
 # 输入大小护栏（与 module.toml max_file_size_mb 一致，PLAN §2）
 MAX_INPUT_MB = {"upscale_image": 100, "upscale_video": 2048}
@@ -547,6 +571,7 @@ async def info():
         "model_id": os.environ.get("EP_MODEL_ID", ""),
         "device": device,
         "backend": backend,
+        "max_concurrent": runner.max_concurrent(),
         "capabilities": CAPABILITIES,
     }
 
@@ -590,10 +615,18 @@ async def _predict(capability: str, request: Request):
         return _error(503, "MODEL_NOT_LOADED",
                       f"waifu2x runtime not ready: {snap['reason']}")
 
-    # 并发闸（PLAN：同一时间只允许 1 个推理；第二请求立即 QUEUE_FULL）
-    if not _INFERENCE_GATE.acquire(blocking=False):
-        return _error(503, "QUEUE_FULL",
-                      "another inference is already running; retry later")
+    # 并发闸：容量 = worker 池大小；超发请求排队（EP 动态准入正常时不会发生），
+    # 超时才 503
+    try:
+        timeout = _queue_timeout_secs()
+        gate = _get_gate()
+        await asyncio.wait_for(gate.acquire(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return _error(
+            503, "QUEUE_FULL",
+            f"all {runner.max_concurrent()} inference slots busy for "
+            f"over {timeout}s; retry later",
+        )
     try:
         out_path = await asyncio.to_thread(
             runner.run_inference,
@@ -613,7 +646,7 @@ async def _predict(capability: str, request: Request):
         logger.exception("unexpected inference failure")
         return _error(500, "INTERNAL_ERROR", f"unexpected error: {exc}")
     finally:
-        _INFERENCE_GATE.release()
+        gate.release()
     return {
         "status": "completed",
         "output_type": "file",

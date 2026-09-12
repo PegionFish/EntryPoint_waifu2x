@@ -18,8 +18,12 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
+import json
+import logging
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -31,6 +35,8 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Callable, Optional
+
+logger = logging.getLogger("waifu2x.runner")
 
 # ── 超时（冻结：图片 1800s / 视频 7200s；env 覆盖仅用于测试/运维调参） ──
 
@@ -399,7 +405,320 @@ def _execute(
     return rc, stdout_lines, stderr_lines
 
 
+# ── 常驻 worker 模式（perf：消除每请求 torch/CUDA/权重冷启动） ──────────────
+#
+# CLI 模式每张图冷起子进程：torch 导入 ~1.8s + CUDA 上下文 + 214MB 权重加载
+# 合计 ~3.5s 固定开销，GPU 实忙仅占墙钟 ~1/3（141/P4 采样实测）。worker 模式
+# 拉起一次 waifu2x_worker.py 常驻进程（内缓 Waifu2x 引擎 + 已加载权重），
+# 每请求只做图像推理；协议为行式 JSON、响应行带 @@EPW@@ 前缀。
+#
+# - 开关：WAIFU2X_WORKER ∈ {1,true,yes,on}（缺省关闭，行为与旧版完全一致）；
+#   仅 upscale_image 走 worker，upscale_video 恒走 CLI（长任务冷启动占比可忽略）
+# - 失败语义：worker 任何失败（超时/崩溃/响应错误）→ kill 后**回退 CLI 模式**
+#   重跑该请求——任务不因 worker 故障失败，只多一次冷启动代价
+# - 序列化：worker 单实例 + 锁，与适配器 Semaphore(1) 并发闸同口径
+
+WORKER_SCRIPT = Path(__file__).with_name("waifu2x_worker.py")
+_RESPONSE_PREFIX = "@@EPW@@"
+
+
+def _worker_enabled() -> bool:
+    return os.environ.get("WAIFU2X_WORKER", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _worker_spawn_timeout() -> int:
+    # ready 行等待上限：覆盖 torch 冷页缓存导入（热机 ~2s，冷盘放宽到 120s）
+    return int(os.environ.get("WAIFU2X_WORKER_SPAWN_TIMEOUT", "120") or "120")
+
+
+class _WorkerProcess:
+    """单例常驻 worker：懒拉起、请求-响应（带超时）、崩溃后由调用方 kill。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._reader: Optional[threading.Thread] = None
+        self._out_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._stderr_buf: "collections.deque[str]" = collections.deque(maxlen=200)
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._next_id = 1
+
+    # ── 生命周期 ─────────────────────────────────────────────────────────
+
+    def _spawn_locked(self) -> None:
+        self._proc = subprocess.Popen(
+            [sys.executable, str(WORKER_SCRIPT)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_subprocess_env(),
+            cwd=str(nunif_root()),
+        )
+        self._out_queue = queue.Queue()
+        self._reader = threading.Thread(
+            target=self._pump_stdout, args=(self._proc.stdout, self._out_queue),
+            daemon=True,
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._pump_stderr, args=(self._proc.stderr,),
+            daemon=True,
+        )
+        self._reader.start()
+        self._stderr_thread.start()
+
+        # 等 ready 行（torch 导入完成后宣告）
+        deadline = time.monotonic() + _worker_spawn_timeout()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.kill()
+                raise RunnerError(
+                    "worker did not report ready in time",
+                    stderr_tail=self.stderr_tail(),
+                )
+            try:
+                line = self._out_queue.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                if self._proc.poll() is not None:
+                    raise RunnerError(
+                        f"worker exited during startup (rc={self._proc.returncode})",
+                        stderr_tail=self.stderr_tail(),
+                    )
+                continue
+            if line is None:
+                raise RunnerError(
+                    "worker stdout closed during startup",
+                    stderr_tail=self.stderr_tail(),
+                )
+            payload = self._parse_line(line)
+            if payload is not None and payload.get("op") == "ready":
+                return
+
+    @staticmethod
+    def _pump_stdout(stream, out_queue) -> None:
+        for line in stream:
+            out_queue.put(line)
+        out_queue.put(None)
+
+    def _pump_stderr(self, stream) -> None:
+        for line in stream:
+            self._stderr_buf.append(line.rstrip("\n"))
+
+    def _parse_line(self, line: str) -> Optional[dict]:
+        if not line.startswith(_RESPONSE_PREFIX):
+            return None  # 第三方库向 stdout 混印的杂行，忽略
+        try:
+            return json.loads(line[len(_RESPONSE_PREFIX):])
+        except json.JSONDecodeError:
+            return None
+
+    def stderr_tail(self, n: int = 40) -> str:
+        return "\n".join(list(self._stderr_buf)[-n:])
+
+    def kill(self) -> None:
+        proc, self._proc, self._reader = self._proc, None, None
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=10)
+
+    # ── 请求-响应 ────────────────────────────────────────────────────────
+
+    def infer(self, **kwargs) -> None:
+        """阻塞版：持锁执行单图推理（池全忙时的排队入口）。"""
+        with self._lock:
+            self._infer_locked(**kwargs)
+
+    def try_infer(self, **kwargs) -> bool:
+        """非阻塞版：worker 空闲则执行并返回 True；忙则立即 False（池轮转下一台）。"""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            self._infer_locked(**kwargs)
+            return True
+        finally:
+            self._lock.release()
+
+    def _infer_locked(
+        self,
+        *,
+        input_path: Path,
+        output_path: Path,
+        weights_dir: Path,
+        gpu: int,
+        method: str,
+        noise_level: int,
+        tile_size: Optional[int],
+        batch_size: Optional[int],
+        tta: bool,
+        timeout: int,
+    ) -> None:
+        """执行单图推理（调用方持锁）；失败抛 RunnerTimeout / RunnerError。"""
+        if self._proc is None or self._proc.poll() is not None:
+            self.kill()
+            self._spawn_locked()
+        assert self._proc is not None and self._proc.stdin is not None
+
+        req_id = self._next_id
+        self._next_id += 1
+        request = {
+            "id": req_id,
+            "op": "infer",
+            "input": str(input_path),
+            "output": str(output_path),
+            "weights_dir": str(weights_dir),
+            "gpu": gpu,
+            "method": method,
+            "noise_level": noise_level,
+            "tile_size": tile_size,
+            "batch_size": batch_size,
+            "tta": tta,
+        }
+        deadline = time.monotonic() + timeout
+        try:
+            self._proc.stdin.write(json.dumps(request) + "\n")
+            self._proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            self.kill()
+            raise RunnerError(f"worker stdin write failed: {exc}",
+                              stderr_tail=self.stderr_tail())
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.kill()
+                raise RunnerTimeout(
+                    f"waifu2x worker timed out after {timeout}s (process killed)",
+                    stderr_tail=self.stderr_tail(),
+                )
+            try:
+                line = self._read_next(min(remaining, 0.5))
+            except (queue.Empty, TimeoutError):
+                if self._proc.poll() is not None:
+                    self.kill()
+                    raise RunnerError(
+                        f"worker died during inference (rc={self._proc.returncode})",
+                        stderr_tail=self.stderr_tail(),
+                    )
+                continue
+            if line is None:
+                self.kill()
+                raise RunnerError("worker stdout closed during inference",
+                                  stderr_tail=self.stderr_tail())
+            payload = self._parse_line(line)
+            if payload is None or payload.get("id") != req_id:
+                continue
+            if payload.get("ok"):
+                if not output_path.is_file():
+                    raise RunnerError(
+                        f"worker did not produce the expected output file: {output_path}",
+                        stderr_tail=self.stderr_tail(),
+                    )
+                return
+            raise RunnerError(
+                f"worker inference failed: {payload.get('error', 'unknown')}",
+                stderr_tail=self.stderr_tail(),
+            )
+
+    def _read_next(self, timeout: float) -> "str | None":
+        """从 stdout 泵线程取下一行（带 timeout；TimeoutError → 上层轮询进程存活）。"""
+        try:
+            return self._out_queue.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError
+
+
+# ── worker 池（§6.8 动态并发的模块侧支撑） ──────────────────────────────────
+#
+# EP 按显存余额与 manifest `[compute] max_concurrent` 准入并发任务；适配器
+# 侧以等容量 worker 进程池承接：每个 worker 独立引擎/显存（P4 上单实例
+# ~1.3GB，8G 卡放 2 路），轮转分发、优先空闲实例。池容量 = 环境变量
+# WAIFU2X_MAX_CONCURRENT（缺省 1 = 单 worker，行为与旧版一致），必须与
+# module.toml 的 max_concurrent 声明一致。
+
+_POOL: Optional["_WorkerPool"] = None
+_POOL_LOCK = threading.Lock()
+
+
+def max_concurrent() -> int:
+    """池容量（= /info 报告的模块并发上限；module.toml 声明须与此一致）。"""
+    try:
+        return max(1, int(os.environ.get("WAIFU2X_MAX_CONCURRENT", "1") or "1"))
+    except ValueError:
+        return 1
+
+
+def _get_pool() -> "_WorkerPool":
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = _WorkerPool(max_concurrent())
+        return _POOL
+
+
+def _kill_pool() -> None:
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is not None:
+            _POOL.kill_all()
+
+
+# 兼容旧名（测试/运维脚本）
+_kill_worker = _kill_pool
+
+
+class _WorkerPool:
+    """N 个常驻 worker 的轮转池：优先派发空闲实例，全忙时排队等待。"""
+
+    def __init__(self, size: int) -> None:
+        self._size = max(1, size)
+        self._workers = [_WorkerProcess() for _ in range(self._size)]
+        self._idx = 0
+        self._idx_lock = threading.Lock()
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    def infer(self, **kwargs) -> None:
+        with self._idx_lock:
+            idx = self._idx
+            self._idx = (self._idx + 1) % self._size
+        # 优先空闲 worker（从轮转位起扫一圈）；全忙 → 轮转位阻塞等待
+        for off in range(self._size):
+            w = self._workers[(idx + off) % self._size]
+            if w.try_infer(**kwargs):
+                return
+        self._workers[idx].infer(**kwargs)
+
+    def kill_all(self) -> None:
+        for w in self._workers:
+            w.kill()
+
+
 # ── 入口 ─────────────────────────────────────────────────────────────
+
+
+def _worker_infer_image(*, in_path: Path, out_path: Path, weights_dir: Path,
+                        params: dict) -> None:
+    _get_pool().infer(
+        input_path=in_path,
+        output_path=out_path,
+        weights_dir=weights_dir,
+        gpu=int(gpu_arg()),
+        method=str(params["method"]),
+        noise_level=int(params["noise_level"]),
+        tile_size=params.get("tile_size"),
+        batch_size=params.get("batch_size"),
+        tta=bool(params.get("tta", False)),
+        timeout=image_timeout(),
+    )
 
 
 def run_inference(
@@ -422,6 +741,21 @@ def run_inference(
     try:
         model_root = resolve_model_root(os.environ.get("EP_MODEL_DIR"))
         weights_dir = resolve_weights_dir(model_root, params["style"])
+
+        # worker 模式（WAIFU2X_WORKER=1，仅图片）：常驻进程推理；任何失败
+        # 回退 CLI 子进程路径，任务不因 worker 故障失败
+        if _worker_enabled() and capability == "upscale_image":
+            try:
+                _worker_infer_image(in_path=in_path, out_path=out_path,
+                                    weights_dir=weights_dir, params=params)
+                return out_path
+            except RunnerTimeout:
+                logger.warning(
+                    "waifu2x worker timed out; killed and falling back to CLI subprocess")
+            except RunnerError as exc:
+                logger.warning(
+                    "waifu2x worker failed (%s); falling back to CLI subprocess", exc)
+
         cmd = build_command(
             params=params,
             capability=capability,
