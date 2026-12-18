@@ -435,6 +435,11 @@ def _validate_value(name: str, spec: dict, value: Any) -> tuple[Any, Optional[st
 # 节点声明残留——两者本模块不消费，校验时忽略而非拒绝。
 PLATFORM_RESERVED_KEYS = {"staging_dir", "output_format"}
 
+# 单模型模块：capability 可服务的 model id（module.toml models[].id）。
+# 请求级 params.model 仅做校验——激活目录（EP_MODEL_DIR）就是该权重的目录，
+# 不存在可切换的其它变体；缺省 / null / 空串保持既有行为。
+SUPPORTED_MODEL_IDS = ("pretrained-20250502",)
+
 
 def validate_params(capability: str, raw: Any) -> tuple[dict, list[str]]:
     """原始 params dict → (生效参数, 错误列表)。缺省填声明默认值；
@@ -451,6 +456,17 @@ def validate_params(capability: str, raw: Any) -> tuple[dict, list[str]]:
                 effective[key] = value
             continue
         if key in PLATFORM_RESERVED_KEYS:
+            continue
+        if key == "model":
+            # 请求级模型校验：单模型不支持重载；空值视为未指定（保持现有行为）。
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            model_id = value.strip() if isinstance(value, str) else value
+            if not isinstance(model_id, str) or model_id not in SUPPORTED_MODEL_IDS:
+                errors.append(
+                    f"model: unsupported model id {value!r} "
+                    f"(this module serves: {', '.join(SUPPORTED_MODEL_IDS)})"
+                )
             continue
         if key not in specs:
             errors.append(f"unknown param: {key!r}")

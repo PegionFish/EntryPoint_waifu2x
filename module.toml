@@ -59,6 +59,7 @@ ready_timeout_secs = 600   # 首次惰性克隆 + 依赖安装余量
 
 [[models]]
 id = "pretrained-20250502"
+capabilities = ["upscale_image", "upscale_video"]
 name = "waifu2x pretrained models (20250502)"
 source = "url"
 url = "https://github.com/nagadomi/nunif/releases/download/0.0.0/waifu2x_pretrained_models_20250502.zip"
@@ -70,6 +71,7 @@ default = true
 
 [[interface.capabilities]]
 name = "upscale_image"
+extension = "image.upscale"
 description = "waifu2x 图像超分与降噪（swin_unet/cunet/upconv，nunif CLI 图像入口）"
 input_type = "image"
 output_type = "file"
@@ -88,6 +90,7 @@ batch_size = { type = "integer", default = 4, min = 1, max = 8, description = "�
 
 [[interface.capabilities]]
 name = "upscale_video"
+extension = "video.upscale"
 description = "waifu2x 视频超分与降噪（抽帧→逐帧推理→回封，PyAV 内嵌 ffmpeg）"
 input_type = "video"
 output_type = "file"

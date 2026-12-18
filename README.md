@@ -77,3 +77,9 @@ waifu2x 图像/视频超分与降噪模块，基于 [nagadomi/nunif](https://git
   内核，RTX 5090 可用），经 timm 传递依赖引入后由 constraints 收敛，模块侧
   不做任何 pin（详见该文件头注与 PLAN D5）。
 - 视频处理依赖 PyAV 自带 ffmpeg，无需系统安装 ffmpeg。
+
+## 模型下载源（2026-12-13 ModelScope 核实）
+
+- `pretrained-20250502`：ModelScope 无 nagadomi/nunif 的 `waifu2x_pretrained_models_20250502.zip`
+  （`deepghs/waifu2x_onnx` 是另一套 4.1 GB ONNX 权重，非本模块 zip）
+  → **保留 nunif GitHub Release 直链**。
